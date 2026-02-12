@@ -1,0 +1,919 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+
+// 使用更穩定的 CDN 連結
+const MP_HANDS_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/hands";
+
+// 將靜態資料移出 Component
+const AUSPICIOUS_SAYINGS = [
+    "馬年大吉\nHappy Year of the Horse", 
+    "馬到成功\nSuccess Immediately", 
+    "龍馬精神\nFull of Vitality", 
+    "一馬當先\nLeading the Way", 
+    "萬馬奔騰\nFull Steam Ahead", 
+    "金馬納福\nGolden Horse Brings Fortune", 
+    "學術有成\nAcademic Excellence", 
+    "財源廣進\nWealth Pouring In", 
+    "身體健康\nGood Health", 
+    "步步高升\nRising Step by Step", 
+    "心想事成\nMay All Wishes Come True", 
+    "年年有餘\nAbundance Every Year"
+];
+
+// 將類別定義移出 Component
+class RedEnvelope {
+  constructor(canvasWidth, currentLevel) {
+    this.isMega = currentLevel === 1 && Math.random() < 0.05;
+    this.level = currentLevel; 
+
+    const safeWidth = canvasWidth || 300;
+    const baseScale = safeWidth < 600 ? 0.7 : 1; 
+
+    if (this.isMega) {
+        this.width = 120 * baseScale; 
+        this.value = 1000; 
+        this.message = "鴻運當頭\nGreat Luck Strikes";
+        this.color = '#FFD700'; 
+        this.speed = Math.random() * 2 + 3; 
+    } else {
+        this.width = (Math.random() * 40 + 40) * baseScale; 
+        this.value = Math.floor(this.width * 2 * currentLevel); 
+        this.message = AUSPICIOUS_SAYINGS[Math.floor(Math.random() * AUSPICIOUS_SAYINGS.length)];
+        this.color = currentLevel === 2 ? '#B71C1C' : '#D32F2F';
+        
+        if (currentLevel === 1) {
+            this.speed = Math.random() * 4 + 5; 
+        } else {
+            this.speed = Math.random() * 8 + 12; 
+        }
+    }
+    
+    this.height = this.width * 1.4;       
+    this.x = Math.random() * (safeWidth - this.width);
+    this.y = -this.height;
+    this.isCaptured = false;
+  }
+
+  update() {
+    this.y += this.speed;
+  }
+
+  draw(ctx) {
+    if (this.isCaptured) return;
+    ctx.save();
+    
+    if (this.isMega) {
+        ctx.shadowBlur = 20;
+        ctx.shadowColor = 'gold';
+    }
+
+    ctx.fillStyle = this.color;
+    ctx.fillRect(this.x, this.y, this.width, this.height);
+    
+    if (!this.isMega) {
+      ctx.fillStyle = '#FFD700';
+      ctx.fillRect(this.x, this.y + this.height * 0.2, this.width, this.height * 0.1);
+      ctx.fillStyle = '#FFD700';
+    } else {
+      ctx.strokeStyle = '#D32F2F';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(this.x + 5, this.y + 5, this.width - 10, this.height - 10);
+      ctx.fillStyle = '#D32F2F';
+    }
+    
+    ctx.font = `bold ${this.width * 0.4}px Arial`;
+    ctx.textAlign = 'center';
+    
+    let text = this.level === 2 ? "吉" : "福";
+    if (this.isMega) text = "大吉";
+
+    ctx.fillText(text, this.x + this.width / 2, this.y + this.height * 0.65);
+    
+    ctx.restore();
+  }
+}
+
+const App = () => {
+  const [gameState, setGameState] = useState('START'); 
+  const [level, setLevel] = useState(1); 
+  const [score, setScore] = useState(0);
+  const [timeLeft, setTimeLeft] = useState(30);
+  const [capturedMessage, setCapturedMessage] = useState("");
+  const [isScriptLoaded, setIsScriptLoaded] = useState(false); 
+  const [isCameraLoading, setIsCameraLoading] = useState(false); 
+  const [errorDetails, setErrorDetails] = useState(null);
+  const [inputMode, setInputMode] = useState('CAMERA'); 
+  const [isMuted, setIsMuted] = useState(false); 
+  
+  const [isCandleLit, setIsCandleLit] = useState(true);
+  const [micPermission, setMicPermission] = useState(false); 
+
+  const [dimensions, setDimensions] = useState({ width: 0, height: 0 });
+
+  const gameStateRef = useRef('START');
+
+  const videoRef = useRef(null);
+  const videoCanvasRef = useRef(null); 
+  const gameCanvasRef = useRef(null);  
+  
+  const handsRef = useRef(null);
+  const streamRef = useRef(null);
+  const envelopesRef = useRef([]);
+  const requestRef = useRef();
+  const audioCtxRef = useRef(null); 
+  const micAnalyserRef = useRef(null);
+  const micStreamRef = useRef(null);
+  
+  const mousePosRef = useRef({ x: -100, y: -100 });
+  const levelRef = useRef(1);
+  
+  const lastDetectionTimeRef = useRef(0);
+  const DETECTION_INTERVAL = 60; 
+  const animationFrameRef = useRef(null); 
+
+  const flameIntensityRef = useRef(1.0); 
+  const smokeParticlesRef = useRef([]);  
+
+  useEffect(() => {
+      gameStateRef.current = gameState;
+  }, [gameState]);
+
+  useEffect(() => {
+      setDimensions({ width: window.innerWidth, height: window.innerHeight });
+
+      const handleResize = () => {
+          setDimensions({ width: window.innerWidth, height: window.innerHeight });
+      };
+      window.addEventListener('resize', handleResize);
+      return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  const initAudio = () => {
+      if (!audioCtxRef.current) {
+          const AudioContext = window.AudioContext || window.webkitAudioContext;
+          audioCtxRef.current = new AudioContext();
+      }
+      if (audioCtxRef.current.state === 'suspended') {
+          audioCtxRef.current.resume();
+      }
+  };
+
+  const initMicFromStream = (stream) => {
+      try {
+          if (!audioCtxRef.current) initAudio();
+          
+          if (stream.getAudioTracks().length > 0) {
+              const analyser = audioCtxRef.current.createAnalyser();
+              analyser.fftSize = 256;
+              const source = audioCtxRef.current.createMediaStreamSource(stream);
+              source.connect(analyser);
+              micAnalyserRef.current = analyser;
+              setMicPermission(true);
+              console.log("麥克風初始化成功 (from stream)");
+          } else {
+              console.warn("串流中沒有音訊軌道");
+              setMicPermission(false);
+          }
+      } catch (err) {
+          console.warn("麥克風分析器初始化失敗:", err);
+          setMicPermission(false);
+      }
+  };
+
+  const startMicDetection = async () => {
+      try {
+          initAudio();
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+          micStreamRef.current = stream; 
+          
+          const analyser = audioCtxRef.current.createAnalyser();
+          analyser.fftSize = 256;
+          const source = audioCtxRef.current.createMediaStreamSource(stream);
+          source.connect(analyser);
+          micAnalyserRef.current = analyser;
+          setMicPermission(true);
+      } catch (err) {
+          console.warn("麥克風啟動失敗", err);
+          setMicPermission(false);
+          // 不再彈出 alert，直接顯示在 UI 上引導點擊
+      }
+  };
+
+  const stopMic = () => {
+      if (micStreamRef.current) {
+          micStreamRef.current.getTracks().forEach(track => track.stop());
+          micStreamRef.current = null;
+      }
+      micAnalyserRef.current = null;
+  };
+
+  const playSound = useCallback((type) => {
+      if (isMuted || !audioCtxRef.current) return;
+      const ctx = audioCtxRef.current;
+      const osc = ctx.createOscillator();
+      const gainNode = ctx.createGain();
+      
+      osc.connect(gainNode);
+      gainNode.connect(ctx.destination);
+      const now = ctx.currentTime;
+
+      switch (type) {
+          case 'COIN': 
+              osc.type = 'sine'; 
+              osc.frequency.setValueAtTime(1200, now);
+              osc.frequency.exponentialRampToValueAtTime(2000, now + 0.1); 
+              gainNode.gain.setValueAtTime(0.3, now);
+              gainNode.gain.exponentialRampToValueAtTime(0.01, now + 0.1); 
+              osc.start(now);
+              osc.stop(now + 0.1);
+              break;
+          case 'MEGA_COIN': 
+              osc.type = 'sine';
+              osc.frequency.setValueAtTime(1318, now);
+              osc.frequency.linearRampToValueAtTime(1568, now + 0.1); 
+              gainNode.gain.setValueAtTime(0, now);
+              gainNode.gain.linearRampToValueAtTime(0.6, now + 0.05); 
+              gainNode.gain.exponentialRampToValueAtTime(0.01, now + 1.5); 
+              osc.start(now);
+              osc.stop(now + 1.5);
+
+              const osc2 = ctx.createOscillator();
+              const gain2 = ctx.createGain();
+              osc2.connect(gain2);
+              gain2.connect(ctx.destination);
+              osc2.type = 'sine';
+              osc2.frequency.setValueAtTime(2637, now); 
+              gain2.gain.setValueAtTime(0.3, now);
+              gain2.gain.exponentialRampToValueAtTime(0.01, now + 1.0);
+              osc2.start(now);
+              osc2.stop(now + 1.0);
+              break;
+          case 'START': 
+              osc.type = 'triangle'; 
+              gainNode.gain.setValueAtTime(0.2, now);
+              gainNode.gain.linearRampToValueAtTime(0, now + 0.6);
+              osc.frequency.setValueAtTime(523.25, now); 
+              osc.frequency.setValueAtTime(659.25, now + 0.1); 
+              osc.frequency.setValueAtTime(783.99, now + 0.2); 
+              osc.start(now);
+              osc.stop(now + 0.6);
+              break;
+          case 'LEVEL_UP': 
+              osc.type = 'square';
+              osc.frequency.setValueAtTime(440, now);
+              osc.frequency.setValueAtTime(880, now + 0.1);
+              osc.frequency.setValueAtTime(1760, now + 0.2);
+              gainNode.gain.setValueAtTime(0.1, now);
+              gainNode.gain.linearRampToValueAtTime(0, now + 0.4);
+              osc.start(now);
+              osc.stop(now + 0.4);
+              break;
+          case 'END': 
+              osc.type = 'sawtooth'; 
+              osc.frequency.setValueAtTime(400, now);
+              osc.frequency.exponentialRampToValueAtTime(100, now + 0.5); 
+              gainNode.gain.setValueAtTime(0.2, now);
+              gainNode.gain.linearRampToValueAtTime(0, now + 0.5);
+              osc.start(now);
+              osc.stop(now + 0.5);
+              break;
+          case 'WISH_SUCCESS': 
+              osc.type = 'sine';
+              osc.frequency.setValueAtTime(523.25, now); 
+              osc.frequency.linearRampToValueAtTime(659.25, now + 0.3); 
+              osc.frequency.linearRampToValueAtTime(783.99, now + 0.6); 
+              osc.frequency.linearRampToValueAtTime(1046.50, now + 1.0); 
+              gainNode.gain.setValueAtTime(0.1, now);
+              gainNode.gain.linearRampToValueAtTime(0.3, now + 0.5);
+              gainNode.gain.exponentialRampToValueAtTime(0.01, now + 2.5);
+              osc.start(now);
+              osc.stop(now + 2.5);
+              break;
+          default: break;
+      }
+  }, [isMuted]);
+
+  useEffect(() => {
+    let isMounted = true;
+
+    const loadScripts = async () => {
+      try {
+        await new Promise((resolve, reject) => {
+          const script = document.createElement('script');
+          script.src = `${MP_HANDS_URL}/hands.js`;
+          script.async = true;
+          script.onload = resolve;
+          script.onerror = () => reject(new Error("無法載入手部偵測腳本"));
+          document.head.appendChild(script);
+        });
+
+        if (!isMounted) return;
+
+        const hands = new window.Hands({
+          locateFile: (file) => `${MP_HANDS_URL}/${file}`,
+        });
+
+        hands.setOptions({
+          maxNumHands: 2,
+          modelComplexity: 1, 
+          minDetectionConfidence: 0.5,
+          minTrackingConfidence: 0.5,
+        });
+
+        hands.onResults((results) => {
+            if (isMounted) processResults(results);
+        });
+
+        handsRef.current = hands;
+        setIsScriptLoaded(true); 
+
+      } catch (err) {
+        if (isMounted) {
+            setErrorDetails({
+                message: "系統載入錯誤",
+                hint: "請檢查網路連線。",
+                originalError: err
+            });
+        }
+      }
+    };
+
+    loadScripts();
+
+    return () => {
+      isMounted = false;
+      stopCamera();
+      stopMic(); 
+      if (handsRef.current) handsRef.current.close();
+      if (audioCtxRef.current) audioCtxRef.current.close();
+      if (animationFrameRef.current) cancelAnimationFrame(animationFrameRef.current);
+    };
+  }, []);
+
+  const stopCamera = () => {
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach(track => track.stop());
+        streamRef.current = null;
+      }
+      micAnalyserRef.current = null; 
+  };
+
+  const handleStartGame = async (targetLevel = 1, mode = 'CAMERA') => {
+      setErrorDetails(null);
+      initAudio();
+
+      setLevel(targetLevel);
+      levelRef.current = targetLevel;
+      setInputMode(mode); 
+      
+      if (targetLevel === 1) {
+          setScore(0);
+          setTimeLeft(30);
+      } else {
+          setTimeLeft(15); 
+      }
+      
+      envelopesRef.current = []; 
+
+      if (mode === 'MOUSE') {
+          setGameState('PLAYING');
+          if (targetLevel === 1) playSound('START');
+          else playSound('LEVEL_UP');
+          return;
+      }
+
+      setIsCameraLoading(true); 
+
+      try {
+          // 檢查是否已有影像串流且狀態正常
+          if (streamRef.current && streamRef.current.active && videoRef.current && !videoRef.current.paused) {
+                 setGameState('PLAYING');
+                 if (targetLevel === 1) playSound('START');
+                 else playSound('LEVEL_UP');
+                 setIsCameraLoading(false);
+                 return;
+          }
+
+          if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+              throw new Error("瀏覽器不支援攝影機 API");
+          }
+
+          await startCamera();
+          
+          setGameState('PLAYING');
+          if (targetLevel === 1) playSound('START');
+          else playSound('LEVEL_UP');
+
+      } catch (err) {
+          console.warn("啟動失敗:", err);
+          const errName = err ? (err.name || err.message || 'UnknownError') : 'UnknownError';
+          setErrorDetails({
+              message: "無法啟動攝影機",
+              hint: getErrorHint(errName),
+              originalError: err
+          });
+      } finally {
+          setIsCameraLoading(false);
+      }
+  };
+
+  const getErrorHint = (errorName) => {
+      const nameStr = String(errorName);
+      if (nameStr.includes("找不到")) return "偵測不到攝影機。";
+      return "請允許攝影機權限，或切換至滑鼠模式。";
+  };
+
+  const startCamera = async () => {
+      stopCamera(); 
+      const constraints = { 
+          video: { facingMode: 'user' },
+          audio: true 
+      };
+      
+      try {
+          const stream = await navigator.mediaDevices.getUserMedia(constraints);
+          // 初始化麥克風分析器
+          initMicFromStream(stream);
+          await setupVideo(stream);
+      } catch (err) {
+          console.warn("Video+Audio failed, retrying video only...", err);
+          // 如果失敗 (例如使用者拒絕麥克風)，嘗試只請求視訊
+          try {
+              const videoStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' } });
+              await setupVideo(videoStream);
+              setMicPermission(false); 
+          } catch (videoErr) {
+              throw videoErr; 
+          }
+      }
+  };
+
+  const setupVideo = async (stream) => {
+      streamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        
+        await new Promise((resolve) => {
+            const checkVideoReady = () => {
+                if (videoRef.current && videoRef.current.readyState >= 2 && videoRef.current.videoWidth > 0) {
+                    resolve();
+                } else {
+                    requestAnimationFrame(checkVideoReady);
+                }
+            };
+
+            videoRef.current.onloadedmetadata = () => {
+                videoRef.current.play()
+                    .then(() => {
+                        checkVideoReady();
+                    })
+                    .catch(e => {
+                        console.error("Play error:", e);
+                        checkVideoReady(); 
+                    });
+            };
+        });
+        
+        runDetectionLoop();
+      }
+  };
+
+  const runDetectionLoop = async () => {
+      if (videoRef.current && handsRef.current && !videoRef.current.paused && !videoRef.current.ended) {
+        try {
+          if (videoRef.current.readyState >= 2) {
+             const now = performance.now();
+             if (now - lastDetectionTimeRef.current >= DETECTION_INTERVAL) {
+                 lastDetectionTimeRef.current = now;
+                 await handsRef.current.send({ image: videoRef.current });
+             }
+          }
+        } catch (e) {
+            // 忽略偵測錯誤
+        }
+        animationFrameRef.current = requestAnimationFrame(runDetectionLoop);
+      }
+  };
+
+  const handleInputMove = useCallback((e) => {
+      if (inputMode !== 'MOUSE') return;
+      const canvas = gameCanvasRef.current;
+      if (!canvas) return;
+
+      const rect = canvas.getBoundingClientRect();
+      const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+      const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+
+      const scaleX = canvas.width / rect.width;
+      const scaleY = canvas.height / rect.height;
+
+      mousePosRef.current = {
+          x: (clientX - rect.left) * scaleX,
+          y: (clientY - rect.top) * scaleY
+      };
+  }, [inputMode]);
+
+  const handPoints = useRef([]);
+
+  const processResults = (results) => {
+    if (inputMode === 'MOUSE') return;
+    handPoints.current = results.multiHandLandmarks || [];
+  };
+
+  const drawCandle = useCallback((ctx, width, height) => {
+      const cx = width / 2;
+      const cy = height / 2 + 100;
+      
+      ctx.fillStyle = '#D32F2F'; 
+      ctx.fillRect(cx - 30, cy, 60, 200);
+      
+      ctx.fillStyle = '#FFCDD2';
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, 30, 10, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = '#333';
+      ctx.lineWidth = 4;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(cx, cy - 15);
+      ctx.stroke();
+
+      if (isCandleLit) {
+          let blowIntensity = 0;
+          if (micAnalyserRef.current) {
+              const dataArray = new Uint8Array(micAnalyserRef.current.frequencyBinCount);
+              micAnalyserRef.current.getByteFrequencyData(dataArray);
+              const average = dataArray.reduce((a, b) => a + b) / dataArray.length;
+              blowIntensity = average / 255; 
+              
+              if (blowIntensity > 0.5) {
+                  flameIntensityRef.current -= 0.01; 
+              } else {
+                  flameIntensityRef.current = Math.min(flameIntensityRef.current + 0.05, 1.0); 
+              }
+
+              if (flameIntensityRef.current < 0.1) {
+                  setIsCandleLit(false);
+                  playSound('WISH_SUCCESS');
+                  for(let i=0; i<10; i++) {
+                      smokeParticlesRef.current.push({
+                          x: cx, y: cy - 20,
+                          vx: (Math.random() - 0.5) * 2,
+                          vy: -Math.random() * 3 - 1,
+                          life: 1.0
+                      });
+                  }
+              }
+          }
+
+          const time = Date.now() / 100;
+          const flicker = (Math.sin(time) + Math.cos(time * 2)) * 5; 
+          const flameH = 80 * flameIntensityRef.current;
+          const flameW = 40 * flameIntensityRef.current;
+
+          ctx.save();
+          ctx.translate(cx, cy - 20);
+          ctx.fillStyle = `rgba(255, 200, 0, 0.8)`; 
+          ctx.shadowBlur = 30 * flameIntensityRef.current;
+          ctx.shadowColor = 'orange';
+          
+          ctx.beginPath();
+          ctx.moveTo(-flameW/2, 0);
+          ctx.quadraticCurveTo(-flameW/2 + flicker, -flameH/2, 0, -flameH);
+          ctx.quadraticCurveTo(flameW/2 + flicker, -flameH/2, flameW/2, 0);
+          ctx.fill();
+
+          ctx.fillStyle = `rgba(255, 255, 255, 0.6)`;
+          ctx.beginPath();
+          ctx.ellipse(0, -10, flameW/4, flameH/4, 0, 0, Math.PI*2);
+          ctx.fill();
+          ctx.restore();
+      } else {
+          ctx.fillStyle = 'rgba(200, 200, 200, 0.5)';
+          smokeParticlesRef.current.forEach((p, idx) => {
+              p.x += p.vx;
+              p.y += p.vy;
+              p.life -= 0.02;
+              if (p.life > 0) {
+                  ctx.beginPath();
+                  ctx.arc(p.x, p.y, 10 * p.life, 0, Math.PI * 2);
+                  ctx.fill();
+              }
+          });
+      }
+  }, [isCandleLit, playSound]);
+
+  const animate = useCallback(() => {
+    const vCtx = videoCanvasRef.current ? videoCanvasRef.current.getContext('2d') : null;
+    const gCtx = gameCanvasRef.current ? gameCanvasRef.current.getContext('2d') : null;
+    const canvasWidth = gameCanvasRef.current ? gameCanvasRef.current.width : 0;
+    const canvasHeight = gameCanvasRef.current ? gameCanvasRef.current.height : 0;
+
+    if (!gCtx || canvasWidth === 0) {
+        requestRef.current = requestAnimationFrame(animate);
+        return;
+    }
+
+    if (inputMode === 'CAMERA' && vCtx && videoRef.current && videoRef.current.readyState >= 2) {
+        vCtx.save();
+        vCtx.clearRect(0, 0, canvasWidth, canvasHeight);
+        vCtx.translate(canvasWidth, 0);
+        vCtx.scale(-1, 1);
+        vCtx.drawImage(videoRef.current, 0, 0, canvasWidth, canvasHeight);
+        vCtx.restore();
+    } else if (inputMode === 'MOUSE' && vCtx) {
+        vCtx.clearRect(0, 0, canvasWidth, canvasHeight);
+    }
+
+    if (gameState === 'PLAYING') {
+        gCtx.clearRect(0, 0, canvasWidth, canvasHeight);
+
+        if (inputMode === 'MOUSE') {
+            gCtx.fillStyle = '#00FF00';
+            gCtx.shadowBlur = 10;
+            gCtx.shadowColor = '#00FF00';
+            gCtx.beginPath();
+            gCtx.arc(mousePosRef.current.x, mousePosRef.current.y, 10, 0, Math.PI * 2);
+            gCtx.fill();
+            gCtx.strokeStyle = 'white';
+            gCtx.lineWidth = 2;
+            gCtx.stroke();
+        } 
+        else if (inputMode === 'CAMERA' && handPoints.current.length > 0) {
+            gCtx.save();
+            gCtx.translate(canvasWidth, 0);
+            gCtx.scale(-1, 1);
+            handPoints.current.forEach(landmarks => {
+                const indexTip = landmarks[8]; 
+                gCtx.fillStyle = '#00FF00';
+                gCtx.shadowBlur = 10;
+                gCtx.shadowColor = '#00FF00';
+                gCtx.beginPath();
+                gCtx.arc(indexTip.x * canvasWidth, indexTip.y * canvasHeight, 10, 0, Math.PI * 2); 
+                gCtx.fill();
+                gCtx.lineWidth = 2;
+                gCtx.strokeStyle = '#FFFFFF';
+                gCtx.stroke();
+            });
+            gCtx.restore();
+        }
+
+        const currentLevel = levelRef.current;
+        const spawnRate = currentLevel === 1 ? 0.05 : 0.08; 
+        if (Math.random() < spawnRate) {
+            envelopesRef.current.push(new RedEnvelope(canvasWidth, currentLevel));
+        }
+
+        envelopesRef.current.forEach((env) => {
+            env.update();
+            env.draw(gCtx); 
+            let isHit = false;
+            if (inputMode === 'CAMERA') {
+                handPoints.current.forEach(landmarks => {
+                    const tip = landmarks[8];
+                    const hX = (1 - tip.x) * canvasWidth;
+                    const hY = tip.y * canvasHeight;
+                    if (hX > env.x && hX < env.x + env.width && hY > env.y && hY < env.y + env.height) isHit = true;
+                });
+            } else {
+                const mX = mousePosRef.current.x;
+                const mY = mousePosRef.current.y;
+                if (mX > env.x && mX < env.x + env.width && mY > env.y && mY < env.y + env.height) isHit = true;
+            }
+
+            if (isHit && !env.isCaptured) {
+                env.isCaptured = true;
+                setScore(s => s + env.value);
+                setCapturedMessage(env.message);
+                if (env.isMega) playSound('MEGA_COIN');
+                else playSound('COIN');
+                setTimeout(() => setCapturedMessage(""), 1200); 
+            }
+        });
+        envelopesRef.current = envelopesRef.current.filter(e => !e.isCaptured && e.y < canvasHeight);
+    } 
+    else if (gameState === 'WISH') {
+        gCtx.clearRect(0, 0, canvasWidth, canvasHeight);
+        drawCandle(gCtx, canvasWidth, canvasHeight);
+    }
+
+    requestRef.current = requestAnimationFrame(animate);
+  }, [gameState, inputMode, playSound, drawCandle]); 
+
+  useEffect(() => {
+    requestRef.current = requestAnimationFrame(animate);
+    return () => cancelAnimationFrame(requestRef.current);
+  }, [animate]);
+
+  useEffect(() => {
+    if (gameState === 'PLAYING') {
+      const timer = setInterval(() => {
+        setTimeLeft(t => {
+          if (t <= 1) {
+            if (levelRef.current === 1) {
+                setGameState('LEVEL_TRANSITION'); 
+                playSound('LEVEL_UP');
+            } else {
+                setGameState('END'); 
+                playSound('END');
+            }
+            return 0;
+          }
+          return t - 1;
+        });
+      }, 1000);
+      return () => clearInterval(timer);
+    }
+  }, [gameState, playSound]);
+
+  const switchToMouseMode = () => handleStartGame(1, 'MOUSE');
+  const handleNextLevel = () => handleStartGame(2, inputMode);
+  const handleRestart = () => handleStartGame(1, inputMode);
+
+  const enterWishMode = () => {
+      setGameState('WISH');
+      setIsCandleLit(true);
+      if (!micStreamRef.current && inputMode === 'CAMERA') {
+          startMicDetection();
+      }
+  };
+
+  const handleCandleClick = () => {
+      if (gameState === 'WISH' && isCandleLit) {
+          setIsCandleLit(false);
+          playSound('WISH_SUCCESS');
+          const cx = dimensions.width / 2;
+          const cy = dimensions.height / 2 + 80;
+          for(let i=0; i<10; i++) {
+              smokeParticlesRef.current.push({
+                  x: cx, y: cy,
+                  vx: (Math.random() - 0.5) * 2,
+                  vy: -Math.random() * 3 - 1,
+                  life: 1.0
+              });
+          }
+      }
+  };
+
+  return (
+    <div 
+        className="fixed inset-0 w-full h-full bg-slate-900 overflow-hidden font-sans text-white cursor-crosshair touch-none"
+        onMouseMove={handleInputMove}
+        onTouchMove={handleInputMove}
+        onClick={handleCandleClick} 
+    >
+      <video ref={videoRef} className="absolute opacity-0 pointer-events-none" playsInline muted />
+      
+      {dimensions.width > 0 && (
+        <>
+            <canvas 
+                ref={videoCanvasRef} 
+                width={dimensions.width} 
+                height={dimensions.height} 
+                className="absolute inset-0 w-full h-full block pointer-events-none z-0" 
+            />
+            <canvas 
+                ref={gameCanvasRef} 
+                width={dimensions.width} 
+                height={dimensions.height} 
+                className="absolute inset-0 w-full h-full block pointer-events-none z-10" 
+            />
+        </>
+      )}
+
+      {/* UI 層 */}
+      {gameState === 'PLAYING' && (
+        <div className="absolute top-4 left-4 right-4 pointer-events-none select-none z-20 flex justify-between items-start">
+            <div className={`backdrop-blur-md border-2 p-3 rounded-2xl shadow-xl transition-colors duration-300 flex flex-col gap-1 max-w-[60%] ${level === 2 ? 'bg-red-900/80 border-yellow-300' : 'bg-red-700/80 border-yellow-400'}`}>
+            <div className="text-xl sm:text-3xl font-black flex items-center gap-2 text-yellow-300 drop-shadow-sm">
+                <span>🧧</span> ${score}
+                <span className="text-xs bg-yellow-500 text-red-900 px-1 py-0.5 rounded">Lv.{level}</span>
+            </div>
+            <div className="text-sm sm:text-xl font-medium opacity-90 flex items-center gap-2">
+                <span>⏳</span> {timeLeft}s
+            </div>
+            </div>
+            
+            <button 
+                onClick={(e) => { e.stopPropagation(); setIsMuted(!isMuted); }}
+                className="pointer-events-auto bg-gray-800/80 p-3 rounded-full hover:bg-gray-700 transition-colors border-2 border-gray-600 active:scale-95"
+            >
+                {isMuted ? '🔇' : '🔊'}
+            </button>
+        </div>
+      )}
+
+      {capturedMessage && (
+        <div className="absolute top-1/3 left-1/2 -translate-x-1/2 pointer-events-none z-30 w-full text-center">
+          <div className="inline-block bg-gradient-to-r from-yellow-400 to-yellow-600 text-red-900 px-8 py-4 rounded-3xl text-3xl sm:text-4xl font-black shadow-[0_0_30px_rgba(250,204,21,0.5)] border-4 border-white animate-bounce whitespace-pre-line leading-tight">
+            {capturedMessage}
+          </div>
+        </div>
+      )}
+
+      {/* 初始畫面 */}
+      {gameState === 'START' && (
+        <div className="absolute inset-0 bg-black/90 flex flex-col items-center justify-center p-6 text-center z-50">
+          <div className="text-7xl sm:text-9xl mb-4 sm:mb-8 animate-bounce">🐎</div>
+          <h1 className="text-4xl sm:text-6xl font-black text-red-600 mb-2 sm:mb-4 drop-shadow-lg tracking-widest">馬年紅包抓抓樂</h1>
+          <div className="bg-white/10 p-6 rounded-2xl mb-8 max-w-md text-left backdrop-blur-sm border border-white/20">
+              <h3 className="text-xl text-yellow-400 font-bold mb-2">📜 遊戲規則</h3>
+              <ul className="text-gray-200 space-y-2 list-disc pl-5">
+                  <li>第一關 (暖身)：30秒，速度適中，有機會抓到<span className="text-yellow-400 font-bold">金色大紅包 ($1000)</span>。</li>
+                  <li>第二關 (極速)：15秒，速度極快，考驗手速！</li>
+                  <li>開啟鏡頭偵測手部動作抓取紅包。</li>
+              </ul>
+          </div>
+          {!isScriptLoaded ? (
+            <div className="flex flex-col items-center gap-4">
+              <div className="w-12 h-12 border-4 border-red-600 border-t-transparent rounded-full animate-spin"></div>
+              <p className="text-yellow-500 font-bold text-xl tracking-widest">AI 模型載入中...</p>
+            </div>
+          ) : errorDetails ? (
+            <div className="bg-red-900/40 p-6 rounded-3xl border-2 border-red-500 max-w-sm backdrop-blur-sm shadow-2xl">
+              <h3 className="text-2xl font-bold text-red-400 mb-2">無法啟動</h3>
+              <p className="text-gray-300 mb-4 text-sm">{String(errorDetails.hint)}</p>
+              <div className="flex flex-col gap-3">
+                  <button onClick={() => handleStartGame(1, 'CAMERA')} className="bg-red-600 text-white px-6 py-3 rounded-full font-bold active:bg-red-700">再試一次</button>
+                  <button onClick={switchToMouseMode} className="bg-yellow-500 text-red-900 px-8 py-3 rounded-full font-bold active:bg-yellow-600">改用滑鼠/觸控</button>
+              </div>
+            </div>
+          ) : (
+            <>
+                <button
+                    onClick={() => handleStartGame(1, 'CAMERA')}
+                    disabled={isCameraLoading}
+                    className={`bg-red-600 text-white px-12 sm:px-20 py-5 sm:py-6 rounded-full text-2xl sm:text-4xl font-black transition-all shadow-[0_8px_0_rgb(153,27,27)] border-2 border-yellow-400 ${isCameraLoading ? 'opacity-50 cursor-not-allowed' : 'hover:bg-red-500 active:scale-95 active:shadow-none translate-y-0'}`}
+                >
+                    {isCameraLoading ? '攝影機啟動中...' : '開始挑戰'}
+                </button>
+                <div className="mt-8">
+                    <button onClick={switchToMouseMode} className="text-gray-500 underline text-sm p-2">使用觸控/滑鼠模式</button>
+                </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* 第一關完成 */}
+      {gameState === 'LEVEL_TRANSITION' && (
+        <div className="absolute inset-0 bg-red-900/95 flex flex-col items-center justify-center p-6 text-center z-50">
+          <h2 className="text-4xl sm:text-6xl font-black text-yellow-400 mb-4 drop-shadow-xl">第一關成功！</h2>
+          <p className="text-2xl text-white mb-6">累積獎金：<span className="text-yellow-300 font-bold">${score}</span></p>
+          <div className="bg-black/40 p-6 rounded-2xl mb-8 max-w-md border border-yellow-500/30 text-left">
+              <h3 className="text-xl font-bold text-yellow-400 mb-2">🔥 下一關：極速挑戰</h3>
+              <ul className="text-gray-200 space-y-1 list-disc pl-5">
+                  <li>紅包掉落速度 <span className="text-red-300 font-bold">加快 3 倍</span></li>
+                  <li>限時 <span className="text-red-300 font-bold">15 秒</span></li>
+                  <li>把握時間，衝刺高分！</li>
+              </ul>
+          </div>
+          <div className="flex flex-col gap-4 w-full max-w-xs">
+              <button onClick={handleNextLevel} className="bg-yellow-500 text-red-900 py-4 rounded-full text-2xl font-black hover:bg-yellow-400 transition-all shadow-xl active:scale-95">繼續挑戰 Level 2 🚀</button>
+              <button onClick={() => setGameState('END')} className="bg-transparent border-2 border-white/50 text-white py-3 rounded-full text-lg font-bold hover:bg-white/10">結束遊戲</button>
+          </div>
+        </div>
+      )}
+
+      {/* 最終結算 */}
+      {gameState === 'END' && (
+        <div className="absolute inset-0 bg-black/95 flex flex-col items-center justify-center p-6 text-center z-50">
+          <h2 className="text-6xl font-black text-yellow-500 mb-6 drop-shadow-2xl">遊戲結束</h2>
+          <p className="text-2xl text-white mb-10">最終獎金<br/><span className="text-7xl font-black text-transparent bg-clip-text bg-gradient-to-b from-yellow-300 to-yellow-600 mt-2 block">${score}</span></p>
+          <div className="flex flex-col gap-4 w-full max-w-xs">
+              <button onClick={enterWishMode} className="bg-gradient-to-r from-pink-500 to-rose-500 text-white px-12 py-4 rounded-full text-2xl font-black hover:scale-105 transition-all shadow-2xl active:scale-95 animate-pulse">✨ 點亮心願</button>
+              <button onClick={handleRestart} className="bg-white text-red-900 px-12 py-4 rounded-full text-2xl font-black hover:bg-yellow-400 transition-all shadow-2xl active:scale-95">重新開始</button>
+          </div>
+        </div>
+      )}
+
+      {/* 許願模式 */}
+      {gameState === 'WISH' && (
+        <div className="absolute inset-0 pointer-events-none z-40 flex flex-col items-center justify-center">
+            {isCandleLit ? (
+                <div className="text-center mt-[-300px]">
+                    <h2 className="text-4xl font-bold text-yellow-300 mb-4 drop-shadow-[0_0_10px_rgba(0,0,0,0.8)]">許下心願...</h2>
+                    <p className="text-white text-lg bg-black/50 px-4 py-2 rounded-full backdrop-blur-sm">
+                        {micPermission ? "請對著蠟燭輕輕吹氣 🌬️或點擊蠟燭以熄滅" : "點擊蠟燭以熄滅"}
+                    </p>
+                </div>
+            ) : (
+                <div className="text-center mt-[-300px] animate-fade-in-up">
+                    <h2 className="text-6xl font-black text-yellow-400 mb-4 drop-shadow-[0_0_20px_rgba(255,215,0,0.8)]">美夢成真</h2>
+                    <button 
+                        onClick={(e) => { e.stopPropagation(); handleRestart(); }} 
+                        className="pointer-events-auto mt-8 bg-white/20 hover:bg-white/40 border border-white text-white px-8 py-2 rounded-full backdrop-blur-md transition-all"
+                    >
+                        回到首頁
+                    </button>
+                </div>
+            )}
+        </div>
+      )}
+
+      <div className="absolute bottom-4 right-4 text-white/30 text-xs font-mono tracking-widest uppercase select-none z-30">Author: Kang-miao Cheng</div>
+    </div>
+  );
+};
+
+export default App;
